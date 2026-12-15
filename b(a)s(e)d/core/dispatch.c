@@ -246,6 +246,23 @@ static void on_fault(int sig, siginfo_t *si, void *uc_) {
         if ((st & 0xfff) + 48 <= 0x1000) { emit("  code_from=", st); dump_words("  code:", st, 12); }
     }
     if ((lr & 0xfff) >= 32 && (lr & 0xfff) <= 0xfe0) { emit("  lr_code_from=", lr - 32); dump_words("  lrcode:", lr - 32, 12); }
+    /* Temporary: dump process mappings when a guest fault occurs. */
+    static const char maps_path[] = "/proc/self/maps";
+    char maps_buf[2048];
+
+    long fd = rawsys(56, (uint64_t)-100,
+                     (uint64_t)maps_path, 0, 0, 0, 0); // openat
+
+    if (fd >= 0) {
+        for (;;) {
+            long n = rawsys(63, fd, (uint64_t)maps_buf,
+                            sizeof maps_buf, 0, 0, 0); // read
+            if (n <= 0) break;
+            rawsys(L_WRITE, 2, (uint64_t)maps_buf, n, 0, 0, 0);
+        }
+        rawsys(57, fd, 0, 0, 0, 0, 0); // close
+    }
+
     rawsys(L_EXIT_GROUP, 128 + sig, 0, 0, 0, 0, 0);
 }
 

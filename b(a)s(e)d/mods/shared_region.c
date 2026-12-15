@@ -33,40 +33,218 @@ static int64_t map_one(int fd, uint64_t addr, uint64_t size, uint64_t off, uint3
     return (r < 0 && r >= -4095) ? r : 0;
 }
 
-struct slide2 { uint32_t version, page_size, page_starts_offset, page_starts_count, page_extras_offset, page_extras_count;
-                uint64_t delta_mask, value_add; };
 
-/* Same algorithm as the kernel's rebase_chain_64 / vm_shared_region_slide_page_v2. */
-static int slide_v2(uint64_t map_addr, uint64_t map_size, const uint8_t *blob, uint32_t slide) {
-    const struct slide2 *si = (const struct slide2 *)blob;
-    if (si->version != 2) { bsed_log("[bsed] shared cache slide info version %ld not supported\n", (long)si->version); return -1; }
-    const uint16_t *starts = (const uint16_t *)(blob + si->page_starts_offset);
-    const uint16_t *extras = (const uint16_t *)(blob + si->page_extras_offset);
-    uint64_t dm = si->delta_mask, vm = ~dm, va = si->value_add;
-    unsigned dshift = (unsigned)__builtin_ctzll(dm) - 2;
-    uint32_t psz = si->page_size;
-    for (uint32_t pg = 0; pg < si->page_starts_count && (uint64_t)(pg + 1) * psz <= map_size; pg++) {
-        uint16_t e = starts[pg];
-        if (e == 0x4000) continue;                          /* DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE */
-        uint8_t *page = (uint8_t *)(map_addr + (uint64_t)pg * psz);
-        uint32_t ci = e & 0x3FF; int more = 1; int extra = (e & 0x8000) != 0;
-        while (more) {
-            uint16_t info = extra ? extras[ci] : e;
-            uint32_t off = (uint32_t)((info & 0x3FF) << 2);
-            uint32_t delta = 1;
-            while (delta && off <= psz - 8) {
-                uint64_t v; memcpy(&v, page + off, 8);
-                delta = (uint32_t)((v & dm) >> dshift);
-                v &= vm;
-                if (v) v += va + slide;
-                memcpy(page + off, &v, 8);
-                off += delta;
-            }
-            if (extra) { more = !(info & 0x8000); ci++; } else more = 0;
-        }
+struct slide2 {
+    uint32_t version, page_size;
+    uint32_t page_starts_offset, page_starts_count;
+    uint32_t page_extras_offset, page_extras_count;
+    uint64_t delta_mask, value_add;
+};
+
+#define SLIDE_PAGE_ATTR_EXTRA      0x8000
+#define SLIDE_PAGE_ATTR_NO_REBASE  0x4000
+#define SLIDE_PAGE_ATTR_END        0x8000
+#define SLIDE_PAGE_VALUE           0x3FFF
+#define SLIDE_PAGE_OFFSET_SHIFT    2
+#define PAGE_SIZE_FOR_SR_SLIDE     4096
+
+static int rebase_chain32(
+    uint8_t *page,
+    uint16_t start,
+    uint32_t slide,
+    const struct slide2 *si)
+{
+    const uint32_t last = PAGE_SIZE_FOR_SR_SLIDE - sizeof(uint32_t);
+    const uint32_t dm = (uint32_t)si->delta_mask;
+    const uint32_t vm = ~dm;
+    const uint32_t va = (uint32_t)si->value_add;
+    const unsigned shift = (unsigned)__builtin_ctz(dm) - 2;
+
+    uint32_t off = start;
+    uint32_t delta = 1;
+
+    if (off > last)
+        return -1;
+
+    while (delta && off <= last) {
+        uint32_t value;
+
+        memcpy(&value, page + off, sizeof(value));
+
+        delta = (value & dm) >> shift;
+        value &= vm;
+
+        if (value)
+            value += va + slide;
+
+        memcpy(page + off, &value, sizeof(value));
+
+        uint64_t next = (uint64_t)off + delta;
+        if (next > UINT32_MAX)
+            return -1;
+
+        off = (uint32_t)next;
     }
+
+    return off > last ? -1 : 0;
+}
+
+static int rebase_chain64(
+    uint8_t *page,
+    uint16_t start,
+    uint32_t slide,
+    const struct slide2 *si)
+{
+    const uint32_t last = PAGE_SIZE_FOR_SR_SLIDE - sizeof(uint64_t);
+    const uint64_t dm = si->delta_mask;
+    const uint64_t vm = ~dm;
+    const uint64_t va = si->value_add;
+    const unsigned shift = (unsigned)__builtin_ctzll(dm) - 2;
+
+    uint32_t off = start;
+    uint32_t delta = 1;
+
+    if (off > last)
+        return -1;
+
+    while (delta && off <= last) {
+        uint64_t value;
+
+        memcpy(&value, page + off, sizeof(value));
+
+        delta = (uint32_t)((value & dm) >> shift);
+        value &= vm;
+
+        if (value)
+            value += va + slide;
+
+        memcpy(page + off, &value, sizeof(value));
+
+        uint64_t next = (uint64_t)off + delta;
+        if (next > UINT32_MAX)
+            return -1;
+
+        off = (uint32_t)next;
+    }
+
+    /* XNU's special case: a pointer straddles the page boundary. */
+    if ((uint64_t)off + sizeof(uint32_t) ==
+        PAGE_SIZE_FOR_SR_SLIDE) {
+        uint32_t value;
+
+        memcpy(&value, page + off, sizeof(value));
+        value += slide;
+        memcpy(page + off, &value, sizeof(value));
+    } else if (off > last) {
+        return -1;
+    }
+
     return 0;
 }
+
+static int slide_v2(
+    uint64_t map_addr,
+    uint64_t map_size,
+    const uint8_t *blob,
+    uint64_t blob_size,
+    uint32_t slide)
+{
+    if (!blob || blob_size < sizeof(struct slide2))
+        return -1;
+
+    const struct slide2 *si = (const struct slide2 *)blob;
+
+    if (si->version != 2 ||
+        si->page_size != PAGE_SIZE_FOR_SR_SLIDE ||
+        !si->delta_mask ||
+        __builtin_ctzll(si->delta_mask) < 2) {
+        bsed_log("[bsed] invalid slide info header\n");
+        return -1;
+    }
+
+    const uint32_t psz = si->page_size;
+    const uint64_t dm = si->delta_mask;
+    const int is_64 = (dm >> 32) != 0;
+
+    if (!is_64 && (uint32_t)dm == 0) {
+        bsed_log("[bsed] invalid 32-bit delta mask\n");
+        return -1;
+    }
+
+    /* Validate both arrays without overflowing their bounds. */
+    if (si->page_starts_offset > blob_size ||
+        si->page_starts_count >
+            (blob_size - si->page_starts_offset) / sizeof(uint16_t) ||
+        si->page_extras_offset > blob_size ||
+        si->page_extras_count >
+            (blob_size - si->page_extras_offset) / sizeof(uint16_t) ||
+        si->page_starts_count > map_size / psz) {
+        bsed_log("[bsed] invalid slide info array bounds\n");
+        return -1;
+    }
+
+    const uint16_t *starts =
+        (const uint16_t *)(blob + si->page_starts_offset);
+
+    const uint16_t *extras =
+        (const uint16_t *)(blob + si->page_extras_offset);
+
+    uint8_t *base = (uint8_t *)(uintptr_t)map_addr;
+
+    for (uint32_t pg = 0; pg < si->page_starts_count; pg++) {
+        uint16_t entry = starts[pg];
+
+        if (entry == SLIDE_PAGE_ATTR_NO_REBASE)
+            continue;
+
+        uint8_t *page = base + (uint64_t)pg * psz;
+
+        if (entry & SLIDE_PAGE_ATTR_EXTRA) {
+            uint32_t index = entry & SLIDE_PAGE_VALUE;
+            uint16_t info;
+
+            do {
+                if (index >= si->page_extras_count) {
+                    bsed_log("[bsed] slide extras index out of bounds\n");
+                    return -1;
+                }
+
+                info = extras[index];
+
+                uint32_t start =
+                    (uint32_t)(info & SLIDE_PAGE_VALUE)
+                    << SLIDE_PAGE_OFFSET_SHIFT;
+
+                int result = is_64
+                    ? rebase_chain64(page, (uint16_t)start, slide, si)
+                    : rebase_chain32(page, (uint16_t)start, slide, si);
+
+                if (result) {
+                    bsed_log("[bsed] invalid slide chain: page %u, extra %u\n",
+                             pg, index);
+                    return -1;
+                }
+
+                index++;
+            } while (!(info & SLIDE_PAGE_ATTR_END));
+        } else {
+            uint32_t start =
+                (uint32_t)entry << SLIDE_PAGE_OFFSET_SHIFT;
+
+            int result = is_64
+                ? rebase_chain64(page, (uint16_t)start, slide, si)
+                : rebase_chain32(page, (uint16_t)start, slide, si);
+
+            if (result) {
+                bsed_log("[bsed] invalid slide chain: page %u\n", pg);
+                return -1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 
 static int64_t sys_check_np(struct task *t, const uint64_t a[6]) {
     (void)t;
@@ -90,7 +268,7 @@ static int64_t sys_map_and_slide(struct task *t, const uint64_t a[6]) {
         if (r) return lin_ret(r);
     }
     if (slide_idx >= 0) {
-        if (slide_v2(m[slide_idx].addr, m[slide_idx].size, blob, slide)) return -22;
+        if (slide_v2(m[slide_idx].addr, m[slide_idx].size, blob, blob_size, slide)) return -22;
         rawsys(L_MPROTECT, m[slide_idx].addr, m[slide_idx].size, m[slide_idx].init_prot & 7, 0, 0, 0);
     }
     cache_base = m[0].addr;

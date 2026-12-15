@@ -3,7 +3,7 @@
 #include <stddef.h>
 
 /* Per-task emulator state. Modules hang their own state off mods[]. */
-struct task { void *mods[16]; int trace; int strict; uint64_t tls; uint32_t sigmask; char root[512]; };
+struct task { void *mods[16]; int trace; int strict; uint64_t tls; uint32_t sigmask; char root[512]; uint64_t tsd[16];};
 
 /* Handler: return >= 0 on success, or -DARWIN_ERRNO on failure. */
 typedef int64_t (*sys_fn)(struct task *t, const uint64_t a[6]);
